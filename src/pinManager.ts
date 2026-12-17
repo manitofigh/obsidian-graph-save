@@ -1,119 +1,194 @@
-import { CustomLeaf, GraphWorker, GraphWorkerMessage } from './types';
-import GraphSavePlugin from './main';
+import { CustomLeaf, GraphRenderer, GraphWorker, GraphWorkerMessage, NodePosition } from './types';
+import type GraphSavePlugin from './main';
+
+interface WorkerRecord {
+	worker: GraphWorker;
+	renderer: GraphRenderer;
+	original: GraphWorker['postMessage'];
+	patched: GraphWorker['postMessage'];
+	forced: Set<string>;
+	dragPositions: Map<string, NodePosition>;
+}
 
 export class PinManager {
 	private pinnedNodes: Set<string>;
 	private lockedNodes = new WeakMap<CustomLeaf, Set<string>>();
-	private originalPostMessages = new WeakMap<GraphWorker, (message: GraphWorkerMessage) => void>();
+	readonly records = new Map<CustomLeaf, WorkerRecord>();
 
 	constructor(private plugin: GraphSavePlugin) {
-		if (!this.plugin.settings.pinnedNodes) {
-			this.plugin.settings.pinnedNodes = [];
+		this.pinnedNodes = new Set(plugin.settings.pinnedNodes);
+	}
+
+	isPinned(id: string) { return this.pinnedNodes.has(id); }
+
+	async pinNode(id: string, leaf: CustomLeaf) {
+		if (this.plugin.unloaded)
+			return;
+		const changed = !this.isPinned(id);
+		if (changed) {
+			this.plugin.settings.pinnedNodes.push(id);
+			this.pinnedNodes.add(id);
 		}
-		this.pinnedNodes = new Set(this.plugin.settings.pinnedNodes);
-	}
-
-	isPinned(nodeId: string): boolean {
-		return this.pinnedNodes.has(nodeId);
-	}
-
-	async pinNode(nodeId: string, graphLeaf: CustomLeaf) {
-		if (!this.plugin.settings.pinnedNodes) this.plugin.settings.pinnedNodes = [];
-
-		if (!this.isPinned(nodeId)) {
-			this.plugin.settings.pinnedNodes.push(nodeId);
-			this.pinnedNodes.add(nodeId);
+		this.plugin.graphManager?.ensureLeaf(leaf);
+		for (const [target, record] of this.records)
+			if (this.isLiveRecord(target, record))
+				this.forceCurrentNode(id, target);
+		if (changed)
 			await this.plugin.saveSettings();
-		}
-
-		const graph = this.getGraphParts(graphLeaf);
-		const node = graph?.nodes.find((n) => n.id === nodeId);
-		if (!graph || !node) return;
-
-		graph.worker.postMessage({
-			forceNode: { id: node.id, x: node.x, y: node.y }
-		});
 	}
 
-	async unpinNode(nodeId: string, graphLeaf: CustomLeaf) {
-		if (!this.plugin.settings.pinnedNodes) return;
-
-		if (this.isPinned(nodeId)) {
-			this.plugin.settings.pinnedNodes = this.plugin.settings.pinnedNodes.filter(id => id !== nodeId);
-			this.pinnedNodes.delete(nodeId);
+	async unpinNode(id: string, leaf: CustomLeaf) {
+		if (this.plugin.unloaded)
+			return;
+		const changed = this.isPinned(id);
+		if (changed) {
+			this.plugin.settings.pinnedNodes = this.plugin.settings.pinnedNodes.filter(n => n !== id);
+			this.pinnedNodes.delete(id);
+		}
+		this.plugin.graphManager?.ensureLeaf(leaf);
+		for (const [target, record] of this.records) {
+			if (this.isLiveRecord(target, record) && !this.isLocked(target, id) && record.renderer.nodes.some(n => n.id === id)) {
+				this.releaseNode(target, id);
+				this.warm(target);
+			}
+		}
+		if (changed)
 			await this.plugin.saveSettings();
-		}
-
-		const graph = this.getGraphParts(graphLeaf);
-		if (!graph) return;
-
-		graph.worker.postMessage({
-			forceNode: { id: nodeId, x: null, y: null }
-		});
 	}
 
-	lockNodes(graphLeaf: CustomLeaf, nodeIds: string[]) {
-		this.lockedNodes.set(graphLeaf, new Set(nodeIds));
+	private isLiveRecord(leaf: CustomLeaf, record: WorkerRecord) { return this.plugin.app.workspace.getLeavesOfType('graph').includes(leaf) && leaf.view?.renderer === record.renderer && record.renderer.worker === record.worker; }
+
+	lockNodes(leaf: CustomLeaf, ids: string[]) { this.lockedNodes.set(leaf, new Set(ids)); }
+
+	lockNode(leaf: CustomLeaf, id: string) { let set = this.lockedNodes.get(leaf); if (!set) {
+		set = new Set();
+		this.lockedNodes.set(leaf, set);
+	} set.add(id); }
+
+	unlockNodes(leaf: CustomLeaf) { this.lockedNodes.delete(leaf); }
+
+	isLocked(leaf: CustomLeaf, id: string) { return !!this.lockedNodes.get(leaf)?.has(id); }
+
+	private getGraphParts(leaf: CustomLeaf) {
+		const renderer = leaf?.view?.renderer;
+		return Array.isArray(renderer?.nodes) && typeof renderer.worker?.postMessage === 'function' ? { nodes: renderer.nodes, worker: renderer.worker, renderer } : null;
 	}
 
-	unlockNodes(graphLeaf: CustomLeaf) {
-		this.lockedNodes.delete(graphLeaf);
-	}
-
-	patchWorker(graphLeaf: CustomLeaf) {
-		const worker = this.getGraphParts(graphLeaf)?.worker;
-		if (!worker || worker.__graphSavePinPatched) return;
-
-		const postMessage = worker.postMessage;
-		const originalPostMessage = (message: GraphWorkerMessage) => postMessage.call(worker, message);
-		this.originalPostMessages.set(worker, originalPostMessage);
-
-		worker.postMessage = (message: GraphWorkerMessage) => {
-			if (message?.forceNode?.x === null && message?.forceNode?.y === null) {
-				if (this.isPinned(message.forceNode.id) || this.isLocked(graphLeaf, message.forceNode.id)) {
-					this.forceCurrentNode(message.forceNode.id, graphLeaf);
+	patchWorker(leaf: CustomLeaf): WorkerRecord | null {
+		const parts = this.getGraphParts(leaf), old = this.records.get(leaf);
+		if (old && parts && old.worker === parts.worker && old.renderer === parts.renderer)
+			return old;
+		if (old)
+			this.unpatchWorker(leaf);
+		if (!parts)
+			return null;
+		const { worker, renderer } = parts;
+		// A renderer normally has its own worker. Do not stack two patches on a shared worker.
+		if ([...this.records.values()].some(record => record.worker === worker))
+			return null;
+		const original = worker.postMessage;
+		const record: WorkerRecord = { worker, renderer, original, forced: new Set(), dragPositions: new Map(), patched: original };
+		record.patched = (message: GraphWorkerMessage, ...args: unknown[]) => {
+			const force = message?.forceNode;
+			if (force && (this.isPinned(force.id) || this.isLocked(leaf, force.id))) {
+				if (force.x === null && force.y === null) {
+					const dragged = record.dragPositions.get(force.id);
+					record.dragPositions.delete(force.id);
+					// Native pointer-up must keep a paused or manually pinned node at its last drag position.
+					if (dragged)
+						this.forcePosition(leaf, dragged, true);
+					else
+						this.forceCurrentNode(force.id, leaf);
 					return;
 				}
+				if (Number.isFinite(force.x) && Number.isFinite(force.y)) {
+					record.dragPositions.set(force.id, { id: force.id, x: force.x!, y: force.y! });
+					record.forced.add(force.id);
+				}
 			}
-			originalPostMessage(message);
+			return original.call(worker, message, ...args);
 		};
-
-		worker.__graphSavePinPatched = true;
+		worker.postMessage = record.patched;
+		this.records.set(leaf, record);
+		return record;
 	}
 
-	unpatchWorker(graphLeaf: CustomLeaf) {
-		const worker = this.getGraphParts(graphLeaf)?.worker;
-		const originalPostMessage = worker ? this.originalPostMessages.get(worker) : null;
-		if (!worker || !originalPostMessage) return;
+	raw(leaf: CustomLeaf, message: GraphWorkerMessage) { const record = this.records.get(leaf); if (record)
+		record.original.call(record.worker, message); }
 
-		worker.postMessage = originalPostMessage;
-		worker.__graphSavePinPatched = false;
-		this.originalPostMessages.delete(worker);
+	warm(leaf: CustomLeaf, alpha = 0.12, alphaTarget = 0) { this.raw(leaf, { run: true, alpha, alphaTarget }); }
+
+	forcePosition(leaf: CustomLeaf, pos: NodePosition, updateRenderer = false) {
+		const record = this.records.get(leaf);
+		if (!record || !Number.isFinite(pos.x) || !Number.isFinite(pos.y))
+			return false;
+		const node = record.renderer.nodes.find(n => n.id === pos.id);
+		if (!node)
+			return false;
+		if (updateRenderer) {
+			node.x = pos.x;
+			node.y = pos.y;
+		}
+		record.forced.add(pos.id);
+		record.dragPositions.delete(pos.id);
+		this.raw(leaf, { forceNode: { id: pos.id, x: pos.x, y: pos.y } });
+		return true;
 	}
 
-	private getGraphParts(graphLeaf: CustomLeaf): { nodes: CustomLeaf['view']['renderer']['nodes']; worker: GraphWorker } | null {
-		const renderer = graphLeaf.view?.renderer;
-		if (!Array.isArray(renderer?.nodes)) return null;
-		if (typeof renderer.worker?.postMessage !== 'function') return null;
-
-		return {
-			nodes: renderer.nodes,
-			worker: renderer.worker,
-		};
+	forceCurrentNode(id: string, leaf: CustomLeaf) {
+		const node = this.records.get(leaf)?.renderer.nodes.find(n => n.id === id);
+		return !!node && this.forcePosition(leaf, node);
 	}
 
-	private isLocked(graphLeaf: CustomLeaf, nodeId: string): boolean {
-		return !!this.lockedNodes.get(graphLeaf)?.has(nodeId);
+	releaseNode(leaf: CustomLeaf, id: string) {
+		const record = this.records.get(leaf);
+		if (!record)
+			return false;
+		// Use the original worker method, not the wrapper which protects locked nodes.
+		this.raw(leaf, { forceNode: { id, x: null, y: null } });
+		record.forced.delete(id);
+		record.dragPositions.delete(id);
+		return true;
 	}
 
-	private forceCurrentNode(nodeId: string, graphLeaf: CustomLeaf) {
-		const graph = this.getGraphParts(graphLeaf);
-		const node = graph?.nodes.find((item) => item.id === nodeId);
-		if (!graph || !node) return;
+	releaseUnpinned(leaf: CustomLeaf) {
+		const record = this.records.get(leaf);
+		if (!record)
+			return 0;
+		const visible = new Set(record.renderer.nodes.map(n => n.id));
+		let count = 0;
+		for (const id of [...record.forced])
+			if (visible.has(id) && !this.isPinned(id) && !this.isLocked(leaf, id)) {
+				this.releaseNode(leaf, id);
+				count++;
+			}
+		return count;
+	}
 
-		graph.worker.postMessage({
-			forceNode: { id: node.id, x: node.x, y: node.y }
-		});
+	unpatchWorker(leaf: CustomLeaf) {
+		const record = this.records.get(leaf);
+		this.unlockNodes(leaf);
+		if (!record)
+			return;
+		// On disable/close release only locks that this plugin owns, including its manual pins.
+		// The saved pin list is not modified and will be reapplied on re-enable.
+		const visible = new Set((record.renderer.nodes || []).map(n => n.id));
+		try {
+			let released = 0;
+			for (const id of record.forced)
+				if (visible.has(id)) {
+					record.original.call(record.worker, { forceNode: { id, x: null, y: null } });
+					released++;
+				}
+			if (released)
+				record.original.call(record.worker, { run: true, alpha: 0.12, alphaTarget: 0 });
+		}
+		catch (error) {
+			console.debug('Graph Save: old graph worker is unavailable', error);
+		}
+		if (record.worker.postMessage === record.patched)
+			record.worker.postMessage = record.original;
+		this.records.delete(leaf);
 	}
 
 	handleRename(newPath: string, oldPath: string): boolean {

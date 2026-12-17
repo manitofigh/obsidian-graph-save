@@ -36,7 +36,7 @@ export interface GraphWorkerMessage {
 }
 
 export interface GraphWorker {
-	postMessage(message: GraphWorkerMessage): void;
+	postMessage(message: GraphWorkerMessage, ...args: unknown[]): void;
 	__graphSavePinPatched?: boolean;
 }
 

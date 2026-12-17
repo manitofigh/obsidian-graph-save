@@ -21,7 +21,10 @@ different layouts per workspace, and some more features.
 - the restoration is a smooth animation of nodes moving to their previous location
 - can take "snapshots" of various graph layouts and switch between them
 - restoring, renmaing, and deleting snapshots
-- "shuffling" to try out a new layout, until you like one that you are satisfied with
+- play/pause the native force simulation without shuffling; manually pinned nodes stay pinned
+- return from a note to the graph in the same tab using the layout and playback state from before navigation
+- "shuffling" to try out a new layout, with a confirmation dialog before changing positions
+- named snapshots are retained until explicitly deleted
 - optional (not enabled by default): it can save graph filters, groups, display, and forces
 - optional (not enabled by default): can save one graph layout per Obsidian Workspaces layout
 
@@ -34,7 +37,8 @@ This is implementation detail-related for anyone who's interested in
 the inner workings of the plugin: the relatively smooth animation 
 that restores the position of the nodes, works by constantly moving 
 the position of the nodes, as Obsidian loads them, towards their final 
-"resting" position where they stay in place. Obsidian keeps 
+"resting" position. When paused, nodes stay in place; when playing,
+these temporary locks are released after restoration. Obsidian keeps 
 re-rendering the graph window as these nodes are being moved by 
 the plugin, giving them a little animation similar to how Obsidian 
 moves the nodes into random spots by default.
@@ -75,4 +79,10 @@ Use `npm run dev` for rebuilds while editing.
 ```bash
 npm run check
 npm run build
+```
+
+Run the mocked graph lifecycle and worker regression tests with:
+
+```bash
+node tests/graph-manager.cjs
 ```

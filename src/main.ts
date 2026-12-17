@@ -1,7 +1,6 @@
-import { Menu, Plugin, TAbstractFile } from 'obsidian';
-import { addGraphActions, removeGraphActions } from './graphActions';
+import { Menu, Modal, Plugin, TAbstractFile } from 'obsidian';
+import { addGraphActions, requestShuffle } from './graphActions';
 import { GraphManager } from './graphManager';
-import { showNotice } from './notice';
 import { GraphSaveSettings, GraphSaveSettingTab, normalizeSettings } from './settings';
 import { SnapshotHistoryModal, SnapshotNameModal } from './snapshotModal';
 import { CustomLeaf } from './types';
@@ -9,13 +8,22 @@ import { CustomLeaf } from './types';
 export default class GraphSavePlugin extends Plugin {
 	settings!: GraphSaveSettings;
 	graphManager!: GraphManager;
-	private graphLeafEvents = new WeakSet<CustomLeaf>();
+	private graphPoll: number | null = null;
+	unloaded = false;
+	readonly shuffleModals = new Map<CustomLeaf, Modal>();
+	private saveQueue: Promise<void> = Promise.resolve();
 
 	async onload() {
+		this.unloaded = false;
 		await this.loadSettings();
+		if (this.unloaded) return;
 		this.graphManager = new GraphManager(this);
 
-		this.app.workspace.onLayoutReady(() => this.setupGraphLeaves());
+		this.app.workspace.onLayoutReady(() => {
+			if (this.unloaded) return;
+			this.setupGraphLeaves();
+			if (this.graphPoll === null) this.graphPoll = window.setInterval(() => this.setupGraphLeaves(), 150);
+		});
 		this.registerEvents();
 		this.registerCommands();
 		this.addSettingTab(new GraphSaveSettingTab(this.app, this));
@@ -24,35 +32,28 @@ export default class GraphSavePlugin extends Plugin {
 	}
 
 	onunload() {
-		void this.graphManager.shutdownAutoSave();
-		this.app.workspace
-			.getLeavesOfType('graph')
-			.forEach((leaf) => {
-				removeGraphActions(leaf as CustomLeaf);
-				this.graphManager.pinManager.unpatchWorker(leaf as CustomLeaf);
-			});
+		this.unloaded = true;
+		if (this.graphPoll !== null) window.clearInterval(this.graphPoll);
+		this.graphPoll = null;
+		for (const modal of [...this.shuffleModals.values()]) modal.close();
+		if (!this.graphManager) return;
+		this.graphManager.stopAutoSave();
+		if (this.settings.enableAutoSave) void this.graphManager.flushAutoSaveNow();
+		this.graphManager.dispose();
 	}
 
 	private setupGraphLeaves() {
-		this.app.workspace
-			.getLeavesOfType('graph')
-			.forEach((leaf) => this.setupGraphLeaf(leaf as CustomLeaf));
-	}
-
-	private setupGraphLeaf(leaf: CustomLeaf) {
-		addGraphActions(leaf, this.graphManager, this);
-		this.registerGraphLeafEvents(leaf);
-		this.graphManager.pinManager.patchWorker(leaf);
-		this.graphManager.queueAutoRestore(leaf);
-	}
-
-	private registerGraphLeafEvents(leaf: CustomLeaf) {
-		if (this.graphLeafEvents.has(leaf)) return;
-		this.graphLeafEvents.add(leaf);
-
-		this.registerDomEvent(leaf.view.containerEl, 'pointerup', () => {
-			if (this.settings.enableAutoSave) void this.graphManager.flushAutoSaveNow();
-		});
+		if (this.unloaded || !this.graphManager) return;
+		const leaves = this.app.workspace.getLeavesOfType('graph') as CustomLeaf[];
+		this.graphManager.reconcileLeaves(leaves);
+		for (const [leaf, modal] of this.shuffleModals) {
+			if (!leaves.includes(leaf)) modal.close();
+		}
+		for (const leaf of leaves) {
+			if (!leaf.view?.containerEl) continue;
+			this.graphManager.setupLeaf(leaf);
+			addGraphActions(leaf, this.graphManager, this);
+		}
 	}
 
 	private registerEvents() {
@@ -92,13 +93,14 @@ export default class GraphSavePlugin extends Plugin {
 		this.addCommand({
 			id: 'shuffle-layout',
 			name: 'Shuffle graph layout',
+			callback: () => requestShuffle(this, this.graphManager),
+		});
+		this.addCommand({
+			id: 'toggle-force-simulation',
+			name: 'Play or pause graph force simulation',
 			callback: () => {
-				if (!this.graphManager.shuffleLayout()) {
-					showNotice('Graph Save: no graph view found');
-					return;
-				}
-				void this.saveSettings();
-				showNotice('Graph Save: layout shuffled');
+				const leaf = this.graphManager.findGraphLeaf();
+				if (leaf) this.graphManager.togglePlayback(leaf);
 			},
 		});
 	}
@@ -108,6 +110,9 @@ export default class GraphSavePlugin extends Plugin {
 	}
 
 	async saveSettings() {
-		await this.saveData(this.settings);
+		const data = JSON.parse(JSON.stringify(this.settings)) as GraphSaveSettings;
+		const task = this.saveQueue.catch(() => {}).then(() => this.saveData(data));
+		this.saveQueue = task;
+		return task;
 	}
 }
